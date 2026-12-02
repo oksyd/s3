@@ -396,6 +396,63 @@ pub(crate) fn apply_copy_metadata_headers(
     apply_metadata_headers(headers, metadata)
 }
 
+pub(crate) fn apply_tagging_headers(
+    headers: &mut HeaderMap,
+    tagging: crate::types::ObjectTagging,
+) -> Result<()> {
+    validate_object_tagging(&tagging)?;
+
+    let params = tagging
+        .tags
+        .into_iter()
+        .map(|tag| (tag.key, tag.value))
+        .collect::<Vec<_>>();
+    let value = crate::util::encode::canonical_query_string(&params);
+
+    headers.insert(
+        "x-amz-tagging",
+        header_value(value, "invalid x-amz-tagging header")?,
+    );
+    Ok(())
+}
+
+fn validate_object_tagging(tagging: &crate::types::ObjectTagging) -> Result<()> {
+    if tagging.tags.len() > 10 {
+        return Err(Error::invalid_config(
+            "object tagging supports at most 10 tags",
+        ));
+    }
+
+    let mut keys = std::collections::BTreeSet::new();
+    for tag in &tagging.tags {
+        if tag.key.is_empty() {
+            return Err(Error::invalid_config("object tag key must not be empty"));
+        }
+        if tag.key.bytes().any(|b| b.is_ascii_control())
+            || tag.value.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(Error::invalid_config(
+                "object tags must not contain ASCII control characters",
+            ));
+        }
+        if !keys.insert(tag.key.as_str()) {
+            return Err(Error::invalid_config("object tag keys must be unique"));
+        }
+        if tag.key.len() > 128 {
+            return Err(Error::invalid_config(
+                "object tag key must be at most 128 bytes",
+            ));
+        }
+        if tag.value.len() > 256 {
+            return Err(Error::invalid_config(
+                "object tag value must be at most 256 bytes",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,5 +860,91 @@ mod tests {
         .expect("metadata override should be valid");
         assert_eq!(headers.get("x-amz-metadata-directive").unwrap(), "REPLACE");
         assert_eq!(headers.get("x-amz-meta-color").unwrap(), "blue");
+    }
+
+    #[test]
+    fn apply_tagging_headers_encodes_tags() {
+        let tagging = crate::types::ObjectTagging {
+            tags: vec![
+                crate::types::Tag {
+                    key: "TagKey".to_string(),
+                    value: "Tag value".to_string(),
+                },
+                crate::types::Tag {
+                    key: "tagkey".to_string(),
+                    value: "tag=value-".to_string(),
+                },
+            ],
+        };
+
+        let mut headers = HeaderMap::new();
+        apply_tagging_headers(&mut headers, tagging).unwrap();
+
+        assert_eq!(
+            headers.get("x-amz-tagging").unwrap(),
+            "TagKey=Tag%20value&tagkey=tag%3Dvalue-"
+        );
+    }
+
+    #[test]
+    fn validate_object_tagging_rejects_invalid_tags() {
+        let cfg = crate::types::ObjectTagging {
+            tags: vec![crate::types::Tag {
+                key: String::new(),
+                value: "v".to_string(),
+            }],
+        };
+        assert_invalid_config(validate_object_tagging(&cfg), "empty");
+
+        let cfg = crate::types::ObjectTagging {
+            tags: vec![crate::types::Tag {
+                key: "key\u{7f}".to_string(),
+                value: "v".to_string(),
+            }],
+        };
+        assert_invalid_config(validate_object_tagging(&cfg), "control");
+
+        let cfg = crate::types::ObjectTagging {
+            tags: vec![crate::types::Tag {
+                key: "k".to_string(),
+                value: "v\u{7f}".to_string(),
+            }],
+        };
+        assert_invalid_config(validate_object_tagging(&cfg), "control");
+
+        let cfg = crate::types::ObjectTagging {
+            tags: (0..11)
+                .map(|idx| crate::types::Tag {
+                    key: format!("k-{idx}"),
+                    value: "v".to_string(),
+                })
+                .collect(),
+        };
+        assert_invalid_config(validate_object_tagging(&cfg), "at most 10");
+
+        let cfg = crate::types::ObjectTagging {
+            tags: vec![
+                crate::types::Tag {
+                    key: "k".to_string(),
+                    value: "v1".to_string(),
+                },
+                crate::types::Tag {
+                    key: "k".to_string(),
+                    value: "v2".to_string(),
+                },
+            ],
+        };
+        assert_invalid_config(validate_object_tagging(&cfg), "unique");
+    }
+
+    fn assert_invalid_config<T>(result: Result<T>, expected: &str) {
+        match result {
+            Err(Error::InvalidConfig { message }) => assert!(
+                message.contains(expected),
+                "expected error message to contain {expected:?}, got {message:?}",
+            ),
+            Err(other) => panic!("expected InvalidConfig, got {other:?}"),
+            Ok(_) => panic!("expected InvalidConfig"),
+        }
     }
 }
