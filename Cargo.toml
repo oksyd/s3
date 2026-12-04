@@ -45,7 +45,7 @@ http-body-util = { version = "0.1.5", default-features = false, optional = true 
 reqx = { version = "0.2.16", default-features = false, optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["time", "sync", "io-util"], optional = true }
 
-metrics = { version = "0.24.6", default-features = false, optional = true }
+metrics = { version = "0.25.1", default-features = false, optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
