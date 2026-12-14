@@ -1,3 +1,13 @@
+## [0.2.3] - 2026-12-14
+
+### 🚀 Features
+
+- *(objects)* Support batch tagging for async and blocking uploads
+## [0.2.2] - 2026-11-13
+
+### ⚙️ Miscellaneous Tasks
+
+- Release s3 version 0.2.2
 ## [0.2.1] - 2026-11-12
 
 ### ⚙️ Miscellaneous Tasks
