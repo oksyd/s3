@@ -8,7 +8,7 @@ documentation = "https://docs.rs/s3"
 keywords = ["s3", "object-storage", "aws", "minio", "sigv4"]
 categories = ["api-bindings", "web-programming::http-client"]
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 include = [
   "Cargo.toml",
@@ -22,38 +22,38 @@ include = [
 ]
 
 [dependencies]
-bytes = { version = "1.12.1", default-features = false, features = ["std"] }
-http = { version = "1.5.0", default-features = false, features = ["std"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+http = { version = "1.6.0", default-features = false, features = ["std"] }
 httpdate = { version = "1.0.3", default-features = false, optional = true }
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing"] }
-url = { version = "2.5.8", default-features = false, features = ["std"], optional = true }
+url = { version = "2.5.9", default-features = false, features = ["std"], optional = true }
 
 base64 = { version = "0.23.1", default-features = false, features = ["std"], optional = true }
 crc-fast = { version = "1.10.0", default-features = false, features = ["std"], optional = true }
-graviola = { version = "0.4.5", default-features = false, optional = true }
+graviola = { version = "0.4.6", default-features = false, optional = true }
 hex = { version = "0.4.3", default-features = false, features = ["std"], optional = true }
 md-5 = { version = "0.11.0", default-features = false, optional = true }
 sha1 = { version = "0.11.0", default-features = false, optional = true }
 
 quick-xml = { version = "0.42.0", default-features = false, features = ["serialize"], optional = true }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "std"], optional = true }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"], optional = true }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"], optional = true }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"], optional = true }
 
 futures-core = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 http-body-util = { version = "0.1.5", default-features = false, optional = true }
-reqx = { version = "0.2.16", default-features = false, optional = true }
-tokio = { version = "1.54.1", default-features = false, features = ["time", "sync", "io-util"], optional = true }
+reqx = { version = "0.2.18", default-features = false, optional = true }
+tokio = { version = "1.54.2", default-features = false, features = ["time", "sync", "io-util"], optional = true }
 
-metrics = { version = "0.24.6", default-features = false, optional = true }
+metrics = { version = "0.25.1", default-features = false, optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8.2" }
 
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"] }
-tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time", "io-util"] }
-ureq = { version = "3.5.2", default-features = false }
+tokio = { version = "1.54.2", default-features = false, features = ["macros", "rt-multi-thread", "time", "io-util"] }
+ureq = { version = "3.6.0", default-features = false }
 
 [features]
 default = ["async-tls-rustls-ring"]

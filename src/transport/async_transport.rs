@@ -247,10 +247,11 @@ impl AsyncTransport {
 #[cfg(test)]
 mod tests {
     use crate::Error;
+    use crate::transport::test_server::{assert_object_tags, capture_request};
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use super::*;
@@ -321,8 +322,6 @@ mod tests {
         }
     }
 
-    type RequestCaptureServer = (SocketAddr, std::thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>);
-
     fn spawn_test_server(
         responses: Vec<Vec<u8>>,
     ) -> Result<(SocketAddr, std::thread::JoinHandle<()>, Arc<AtomicUsize>)> {
@@ -388,59 +387,64 @@ mod tests {
         Ok((addr, handle, hits))
     }
 
-    fn spawn_request_capture_server(response: Vec<u8>) -> Result<RequestCaptureServer> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| Error::transport("failed to bind test server", Some(Box::new(e))))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| Error::transport("failed to configure test server", Some(Box::new(e))))?;
-        let addr = listener.local_addr().map_err(|e| {
-            Error::transport("failed to read test server address", Some(Box::new(e)))
-        })?;
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let captured_thread = captured.clone();
+    fn signed_client(addr: SocketAddr) -> Result<crate::Client> {
+        crate::Client::builder(format!("http://{addr}"))?
+            .region("us-east-1")
+            .auth(crate::Auth::Static(crate::Credentials::new(
+                "key", "secret",
+            )?))
+            .max_attempts(1)
+            .timeout(Duration::from_secs(5))
+            .build()
+    }
 
-        let handle = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-                        let mut request = Vec::new();
-                        let mut buf = [0u8; 1024];
-                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                            match stream.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => request.extend_from_slice(&buf[..n]),
-                                Err(err)
-                                    if matches!(
-                                        err.kind(),
-                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
-                                    ) =>
-                                {
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        *captured_thread.lock().expect("capture lock") = request;
-                        let _ = stream.write_all(&response);
-                        let _ = stream.flush();
-                        return;
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => return,
-                }
-            }
-        });
+    #[tokio::test]
+    async fn put_object_encodes_and_signs_tags_only_when_set() -> Result<()> {
+        for tagged in [false, true] {
+            let (addr, handle) = capture_request("");
+            let put = signed_client(addr)?.objects().put("bucket", "key");
+            let put = if tagged {
+                put.tag("key", "")?
+                    .tags([("Key", "中 +/="), ("env", "prod")])?
+            } else {
+                put
+            };
+            let put = put.tags(std::iter::empty::<(&str, &str)>())?;
+            put.send().await?;
+            let request = handle.join().expect("test server thread");
+            assert_object_tags(
+                &request,
+                tagged.then_some("Key=%E4%B8%AD%20%2B%2F%3D&env=prod&key="),
+            );
+        }
+        Ok(())
+    }
 
-        Ok((addr, handle, captured))
+    #[cfg(feature = "multipart")]
+    #[tokio::test]
+    async fn multipart_upload_signs_tags_alongside_metadata() -> Result<()> {
+        let (addr, handle) = capture_request(
+            "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>",
+        );
+        signed_client(addr)?
+            .objects()
+            .create_multipart_upload("bucket", "key")
+            .content_type("text/plain")?
+            .tags(std::collections::HashMap::from([
+                ("env", "dev"),
+                ("team", "docs"),
+            ]))?
+            .tag("tier", "1")?
+            .metadata("owner", "alice")?
+            .send()
+            .await?;
+        let request = handle.join().expect("test server thread");
+        assert!(request.starts_with("POST /bucket/key?uploads= HTTP/1.1\r\n"));
+        assert_object_tags(&request, Some("env=dev&team=docs&tier=1"));
+        let request = request.to_ascii_lowercase();
+        assert!(request.contains("\r\ncontent-type: text/plain\r\n"));
+        assert!(request.contains("\r\nx-amz-meta-owner: alice\r\n"));
+        Ok(())
     }
 
     #[cfg(feature = "multipart")]
@@ -452,11 +456,7 @@ mod tests {
           <Upload><Key>a%2F..%2F%00%2B%25</Key><UploadId>first</UploadId></Upload>
           <Upload><Key>a%2F..%2F%00%2B%25</Key><UploadId>second</UploadId></Upload>
         </ListMultipartUploadsResult>"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (addr, handle, captured) = spawn_request_capture_server(response.into_bytes())?;
+        let (addr, handle) = capture_request(body);
         let client = crate::Client::builder(format!("http://{addr}"))?
             .region("us-east-1")
             .max_attempts(1)
@@ -471,9 +471,7 @@ mod tests {
             .max_uploads(2)?
             .send()
             .await?;
-        handle.join().expect("test server thread");
-        let request = captured.lock().expect("capture lock");
-        let request = std::str::from_utf8(&request).unwrap();
+        let request = handle.join().expect("test server thread");
         assert!(request.starts_with("GET /bucket?encoding-type=url&key-marker=a%2F..%2F%00%2B%25&max-uploads=2&prefix=a%2F%00&upload-id-marker=id%252F%2Bold&uploads= HTTP/1.1\r\n"));
         assert_eq!(page.next_key_marker.as_deref(), Some("a/../\0+%"));
         assert_eq!(page.next_upload_id_marker.as_deref(), Some("id%2F+next"));
@@ -485,9 +483,7 @@ mod tests {
 
     #[tokio::test]
     async fn object_requests_preserve_key_paths() -> Result<()> {
-        let (addr, handle, captured) = spawn_request_capture_server(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-        )?;
+        let (addr, handle) = capture_request("");
         let client = crate::Client::builder(format!("http://{addr}"))?
             .region("us-east-1")
             .max_attempts(1)
@@ -498,18 +494,14 @@ mod tests {
             .get("bucket", "a/../b/./%2e//中\n")
             .send()
             .await?;
-        handle.join().expect("test server thread");
-        let request = captured.lock().expect("capture lock");
-        let request = std::str::from_utf8(&request).unwrap();
+        let request = handle.join().expect("test server thread");
         assert!(request.starts_with("GET /bucket/a/../b/./%252e//%E4%B8%AD%0A HTTP/1.1\r\n"));
         Ok(())
     }
 
     #[tokio::test]
     async fn send_bytes_sets_content_length() -> Result<()> {
-        let (addr, handle, captured) = spawn_request_capture_server(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-        )?;
+        let (addr, handle) = capture_request("");
         let transport = AsyncTransport::new(
             RetryConfig {
                 max_attempts: 1,
@@ -530,12 +522,7 @@ mod tests {
                 AsyncBody::Bytes(Bytes::from_static(b"abc")),
             )
             .await?;
-        handle
-            .join()
-            .map_err(|_| Error::transport("test server thread panicked", None))?;
-
-        let request = String::from_utf8(captured.lock().expect("capture lock").clone())
-            .map_err(|e| Error::decode("captured request is not valid UTF-8", Some(Box::new(e))))?;
+        let request = handle.join().expect("test server thread");
         let request = request.to_ascii_lowercase();
         assert_eq!(request.matches("\r\ncontent-length: ").count(), 1);
         assert!(request.contains("\r\ncontent-length: 3\r\n"));

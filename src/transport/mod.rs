@@ -13,6 +13,8 @@ const REDACTED_HOST: &str = "<redacted-host>";
 pub(crate) mod async_transport;
 #[cfg(feature = "_blocking")]
 pub(crate) mod blocking_transport;
+#[cfg(test)]
+mod test_server;
 
 #[cfg(all(feature = "metrics", any(feature = "_async", feature = "_blocking")))]
 use http::HeaderMap;

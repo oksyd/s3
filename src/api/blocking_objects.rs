@@ -11,9 +11,10 @@ use http::{HeaderMap, HeaderValue, Method};
 
 use super::common::{
     ByteRange, ObjectConditions, apply_copy_metadata_headers, apply_metadata_headers,
-    insert_header, insert_validated_header, next_list_v2_continuation_token, parse_xml_response,
-    push_delete_object, push_metadata, validate_content_length_matches_body, validate_max_keys,
-    validate_query_token, validated_header_value, xml_body_headers,
+    apply_tagging_header, extend_tags, insert_header, insert_validated_header,
+    next_list_v2_continuation_token, parse_xml_response, push_delete_object, push_metadata,
+    validate_content_length_matches_body, validate_max_keys, validate_query_token,
+    validated_header_value, xml_body_headers,
 };
 #[cfg(feature = "multipart")]
 use super::common::{
@@ -99,6 +100,7 @@ impl BlockingObjectsService {
             bucket: bucket.into(),
             key: key.into(),
             headers: HeaderMap::new(),
+            tags: Vec::new(),
             content_length: None,
             #[cfg(feature = "checksums")]
             checksum: None,
@@ -161,8 +163,8 @@ impl BlockingObjectsService {
             client: self.client.clone(),
             bucket: bucket.into(),
             key: key.into(),
-            content_type: None,
-            metadata: HeaderMap::new(),
+            headers: HeaderMap::new(),
+            tags: Vec::new(),
         }
     }
 
@@ -509,6 +511,8 @@ impl BlockingHeadObjectRequest {
 ///     .objects()
 ///     .put("my-bucket", "notes/hello.txt")
 ///     .content_type("text/plain; charset=utf-8")?
+///     .tag("category", "notes")?
+///     .tags([("team", "docs"), ("env", "dev")])?
 ///     .body_bytes("hello from s3-rs")
 ///     .send()?;
 /// # let _ = output;
@@ -520,6 +524,7 @@ pub struct BlockingPutObjectRequest {
     bucket: String,
     key: String,
     headers: HeaderMap,
+    tags: Vec<(String, String)>,
     content_length: Option<u64>,
     #[cfg(feature = "checksums")]
     checksum: Option<crate::types::Checksum>,
@@ -629,6 +634,29 @@ impl BlockingPutObjectRequest {
         Ok(self)
     }
 
+    /// Adds an object tag. Pass the key and value without URL encoding.
+    ///
+    /// Each object accepts up to 10 tags with unique, case-sensitive keys.
+    /// Keys must be 1–128 UTF-16 code units long and values 0–256.
+    /// Neither may contain ASCII control characters.
+    pub fn tag(self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+        self.tags([(key, value)])
+    }
+
+    /// Appends object tags from unencoded key-value pairs.
+    ///
+    /// The limits in [`Self::tag`] apply across all calls to `tag` and `tags`.
+    /// Duplicate keys are rejected. An empty iterator leaves existing tags unchanged.
+    pub fn tags<I, K, V>(mut self, tags: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        extend_tags(&mut self.tags, tags)?;
+        Ok(self)
+    }
+
     #[cfg(feature = "checksums")]
     /// Sets a checksum to be sent with the upload.
     pub fn checksum(mut self, checksum: crate::types::Checksum) -> Self {
@@ -665,16 +693,13 @@ impl BlockingPutObjectRequest {
 
     /// Sends the request.
     pub fn send(self) -> Result<PutObjectOutput> {
-        let headers = self.headers;
+        let mut headers = self.headers;
+        apply_tagging_header(&mut headers, self.tags)?;
 
         #[cfg(feature = "checksums")]
-        let headers = {
-            let mut headers = headers;
-            if let Some(checksum) = self.checksum {
-                checksum.apply(&mut headers)?;
-            }
-            headers
-        };
+        if let Some(checksum) = self.checksum {
+            checksum.apply(&mut headers)?;
+        }
 
         let body = match self.body {
             BlockingBody::Empty => {
@@ -885,35 +910,49 @@ pub struct BlockingCreateMultipartUploadRequest {
     client: BlockingClient,
     bucket: String,
     key: String,
-    content_type: Option<HeaderValue>,
-    metadata: HeaderMap,
+    headers: HeaderMap,
+    tags: Vec<(String, String)>,
 }
 
 #[cfg(feature = "multipart")]
 impl BlockingCreateMultipartUploadRequest {
     /// Sets the Content-Type header.
     pub fn content_type(mut self, value: impl Into<String>) -> Result<Self> {
-        self.content_type = Some(validated_header_value(
-            &value.into(),
+        insert_validated_header(
+            &mut self.headers,
+            http::header::CONTENT_TYPE,
+            value.into(),
             "invalid Content-Type header",
-        )?);
+        )?;
         Ok(self)
     }
 
     /// Adds a user metadata entry.
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
-        push_metadata(&mut self.metadata, key, value)?;
+        push_metadata(&mut self.headers, key, value)?;
+        Ok(self)
+    }
+
+    /// Adds a tag to the completed object using the same rules as [`BlockingPutObjectRequest::tag`].
+    pub fn tag(self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+        self.tags([(key, value)])
+    }
+
+    /// Appends tags to the completed object using the same rules as [`BlockingPutObjectRequest::tags`].
+    pub fn tags<I, K, V>(mut self, tags: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        extend_tags(&mut self.tags, tags)?;
         Ok(self)
     }
 
     /// Sends the request.
     pub fn send(self) -> Result<CreateMultipartUploadOutput> {
-        let mut headers = HeaderMap::new();
-        if let Some(value) = self.content_type {
-            headers.insert(http::header::CONTENT_TYPE, value);
-        }
-
-        apply_metadata_headers(&mut headers, self.metadata)?;
+        let mut headers = self.headers;
+        apply_tagging_header(&mut headers, self.tags)?;
 
         let resp = self.client.execute(
             Method::POST,
@@ -1765,6 +1804,31 @@ mod tests {
                 .metadata("bad key", "value"),
             "metadata key",
         );
+    }
+
+    #[test]
+    fn upload_builders_reject_invalid_tags_immediately() -> Result<()> {
+        let objects = test_client().objects();
+        let put = || objects.put("bucket", "key");
+        assert_invalid_config(put().tag("env", "dev")?.tag("env", "prod"), "unique");
+        assert_invalid_config(put().tags([("env", "dev"), ("env", "prod")]), "unique");
+        assert_invalid_config(put().tag("env", "dev")?.tags([("env", "prod")]), "unique");
+
+        let tags = (0..9).map(|n| (format!("key-{n}"), "value"));
+        let full = put().tags(tags)?.tag("env", "dev")?;
+        assert_invalid_config(full.tags([("extra", "")]), "at most 10");
+
+        #[cfg(feature = "multipart")]
+        {
+            let upload = || objects.create_multipart_upload("bucket", "key");
+            assert_invalid_config(upload().tag("", "dev"), "empty");
+            assert_invalid_config(upload().tags([("env", "dev"), ("", "value")]), "empty");
+            assert_invalid_config(
+                upload().tags([("env", "dev")])?.tag("env", "prod"),
+                "unique",
+            );
+        }
+        Ok(())
     }
 
     #[test]
