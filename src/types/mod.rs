@@ -762,6 +762,13 @@ pub struct BucketTagging {
     pub tags: Vec<Tag>,
 }
 
+/// Object tag set.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectTagging {
+    /// Tags associated with the object.
+    pub tags: Vec<Tag>,
+}
+
 /// Tag key/value pair.
 #[derive(Clone, Debug)]
 pub struct Tag {

@@ -11,9 +11,9 @@ use http::{HeaderMap, HeaderValue, Method};
 
 use super::common::{
     ByteRange, ObjectConditions, apply_copy_metadata_headers, apply_metadata_headers,
-    insert_header, insert_validated_header, next_list_v2_continuation_token, parse_xml_response,
-    push_delete_object, push_metadata, validate_content_length_matches_body, validate_max_keys,
-    validate_query_token, validated_header_value, xml_body_headers,
+    apply_tagging_headers, insert_header, insert_validated_header, next_list_v2_continuation_token,
+    parse_xml_response, push_delete_object, push_metadata, validate_content_length_matches_body,
+    validate_max_keys, validate_query_token, validated_header_value, xml_body_headers,
 };
 #[cfg(feature = "multipart")]
 use super::common::{
@@ -27,7 +27,7 @@ use crate::{
     transport::async_transport::{AsyncBody, boxed_byte_stream},
     types::{
         CopyObjectOutput, DeleteObjectIdentifier, DeleteObjectsOutput, GetObjectOutput,
-        HeadObjectOutput, ListObjectsV2Output, PresignedRequest, PutObjectOutput,
+        HeadObjectOutput, ListObjectsV2Output, ObjectTagging, PresignedRequest, PutObjectOutput,
     },
 };
 
@@ -86,6 +86,7 @@ impl ObjectsService {
             bucket: bucket.into(),
             key: key.into(),
             headers: HeaderMap::new(),
+            tagging: None,
             content_length: None,
             #[cfg(feature = "checksums")]
             checksum: None,
@@ -146,6 +147,7 @@ impl ObjectsService {
             key: key.into(),
             content_type: None,
             metadata: HeaderMap::new(),
+            tagging: None,
         }
     }
 
@@ -508,6 +510,7 @@ pub struct PutObjectRequest {
     bucket: String,
     key: String,
     headers: HeaderMap,
+    tagging: Option<ObjectTagging>,
     content_length: Option<u64>,
     #[cfg(feature = "checksums")]
     checksum: Option<crate::types::Checksum>,
@@ -617,6 +620,21 @@ impl PutObjectRequest {
         Ok(self)
     }
 
+    /// Adds a tag.
+    pub fn tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+        let tag = crate::types::Tag {
+            key: key.into(),
+            value: value.into(),
+        };
+        self.tagging = if let Some(mut tagging) = self.tagging {
+            tagging.tags.push(tag);
+            Some(tagging)
+        } else {
+            Some(ObjectTagging { tags: vec![tag] })
+        };
+        Ok(self)
+    }
+
     #[cfg(feature = "checksums")]
     /// Sets a checksum to be sent with the upload.
     pub fn checksum(mut self, checksum: crate::types::Checksum) -> Self {
@@ -655,16 +673,16 @@ impl PutObjectRequest {
 
     /// Sends the request.
     pub async fn send(self) -> Result<PutObjectOutput> {
-        let headers = self.headers;
+        let mut headers = self.headers;
+
+        if let Some(tagging) = self.tagging {
+            apply_tagging_headers(&mut headers, tagging)?;
+        }
 
         #[cfg(feature = "checksums")]
-        let headers = {
-            let mut headers = headers;
-            if let Some(checksum) = self.checksum {
-                checksum.apply(&mut headers)?;
-            }
-            headers
-        };
+        if let Some(checksum) = self.checksum {
+            checksum.apply(&mut headers)?;
+        }
 
         let body = match self.body {
             AsyncBody::Empty => {
@@ -888,6 +906,7 @@ pub struct CreateMultipartUploadRequest {
     key: String,
     content_type: Option<HeaderValue>,
     metadata: HeaderMap,
+    tagging: Option<ObjectTagging>,
 }
 
 #[cfg(feature = "multipart")]
@@ -907,11 +926,29 @@ impl CreateMultipartUploadRequest {
         Ok(self)
     }
 
+    /// Adds a tag.
+    pub fn tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Result<Self> {
+        let tag = crate::types::Tag {
+            key: key.into(),
+            value: value.into(),
+        };
+        self.tagging = if let Some(mut tagging) = self.tagging {
+            tagging.tags.push(tag);
+            Some(tagging)
+        } else {
+            Some(ObjectTagging { tags: vec![tag] })
+        };
+        Ok(self)
+    }
+
     /// Sends the request.
     pub async fn send(self) -> Result<CreateMultipartUploadOutput> {
         let mut headers = HeaderMap::new();
         if let Some(value) = self.content_type {
             headers.insert(http::header::CONTENT_TYPE, value);
+        }
+        if let Some(tagging) = self.tagging {
+            apply_tagging_headers(&mut headers, tagging)?;
         }
 
         apply_metadata_headers(&mut headers, self.metadata)?;
@@ -1812,15 +1849,19 @@ mod tests {
             .if_none_match("*")
             .expect("If-None-Match wildcard should be valid")
             .if_match("\"etag\"")
-            .expect("If-Match should be valid");
+            .expect("If-Match should be valid")
+            .tag("tag", "value")
+            .expect("tag should be valid");
 
-        let headers = request.headers;
+        let mut headers = request.headers;
+        apply_tagging_headers(&mut headers, request.tagging.unwrap()).unwrap();
+
         assert_eq!(
             headers.get(http::header::CONTENT_TYPE).unwrap(),
             "text/plain"
         );
         assert_eq!(headers.get("x-amz-meta-owner").unwrap(), "alice");
-
+        assert_eq!(headers.get("x-amz-tagging").unwrap(), "tag=value");
         assert_eq!(
             headers
                 .get(http::header::IF_NONE_MATCH)
